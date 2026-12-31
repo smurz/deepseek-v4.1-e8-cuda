@@ -1,0 +1,6 @@
+torch>=2.5.0
+numpy>=1.26.0
+safetensors>=0.4.5
+tokenizers>=0.20.0
+huggingface-hub>=0.28.0
+hf-xet>=1.0.0
