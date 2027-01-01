@@ -912,11 +912,17 @@ class DSL24SCudaKernels:
         self._p_dn = _ArgPack((u64,) * 10)
         self._p_dec = _ArgPack((u64,) * 5 + (i32, i32, i32))
 
-        # Static scratch buffers for GPU-driven L24S MoE (7.08 MB total!)
+        # Static scratch buffers for GPU-driven L24S MoE (7.08 MB total; prefill _dec_w_buf is lazy!)
         self._gate_f32 = torch.empty((48, 8, 2304), dtype=torch.float32, device=device)
         self._up_f32 = torch.empty((48, 8, 2304), dtype=torch.float32, device=device)
-        self._dec_w_2304x5120 = torch.empty((2304, 5120), dtype=torch.bfloat16, device=device)
-        self._dec_w_5120x2304 = torch.empty((5120, 2304), dtype=torch.bfloat16, device=device)
+        self._dec_w_buf: torch.Tensor | None = None
+
+    def get_dec_w_buf(self, M: int, K: int) -> torch.Tensor:
+        if M * K == 2304 * 5120:
+            if self._dec_w_buf is None:
+                self._dec_w_buf = torch.empty((2304 * 5120,), dtype=torch.bfloat16, device=self.device)
+            return self._dec_w_buf.view(M, K)
+        return torch.empty((M, K), dtype=torch.bfloat16, device=self.device)
 
     def set_stream(self, stream: torch.cuda.Stream):
         self.stream_ptr = ctypes.c_void_p(stream.cuda_stream)
@@ -926,12 +932,7 @@ class DSL24SCudaKernels:
     ) -> torch.Tensor:
         R3, K8 = lo.shape
         K = K8 * 8
-        if M == 2304 and K == 5120:
-            out = self._dec_w_2304x5120
-        elif M == 5120 and K == 2304:
-            out = self._dec_w_5120x2304
-        else:
-            out = torch.empty((M, K), dtype=torch.bfloat16, device=self.device)
+        out = self.get_dec_w_buf(M, K)
         p = self._p_dec
         v = p.vals
         v[0].value = lo.data_ptr()
