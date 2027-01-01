@@ -162,7 +162,7 @@ def sparse_attn(
     attn_sink: torch.Tensor,
     topk_idxs: torch.Tensor,
     softmax_scale: float,
-    chunk_s: int = 64,
+    chunk_s: int = 16,
 ) -> torch.Tensor:
     """
     q: [B, S, H, D] bf16
@@ -196,6 +196,7 @@ def sparse_attn(
         denom = exp_s.sum(dim=-1, keepdim=True) + torch.exp(sink - m)
         probs = exp_s / denom
         out[:, st:en] = torch.einsum("bshk,bskd->bshd", probs, kv_sel).to(q.dtype)
+        del q_c, kv_sel, scores, m, exp_s, denom, probs
 
     return out
 
