@@ -46,6 +46,7 @@ from ds_kernels import (
     sparse_attn,
 )
 from ds_nvrtc import CudaModule, DSE8CudaKernels
+from ds_leech24_kernels import DSL24SCudaKernels
 
 
 # ---------------------------------------------------------------------------
@@ -1327,6 +1328,7 @@ class E8MoE(nn.Module):
         file_prefix: str | None = None,
         moe_bits: float = 2.0,
         shapes_1p5_bf16: torch.Tensor | None = None,
+        moe_mode: str = "e8_2bit",
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -1342,6 +1344,7 @@ class E8MoE(nn.Module):
         self.in_vram = in_vram
         self.use_triton = use_triton
         self.moe_bits = moe_bits
+        self.moe_mode = moe_mode
         self.shapes_1p5_bf16 = shapes_1p5_bf16
 
         self.gate = Gate(args, n_routed_experts=self.n_routed_experts, n_activated_experts=self.n_activated_experts)
@@ -1354,6 +1357,15 @@ class E8MoE(nn.Module):
         self.d_c1: dict[str, torch.Tensor] = {}
         self.d_sc: dict[str, torch.Tensor] = {}
         self.d_sg: dict[str, torch.Tensor] = {}
+        # 24D Algebraic Leech (L24S, 2.250 bpp) storage & GPU pointer tables
+        self.l24_lo: dict[str, torch.Tensor] = {}
+        self.l24_hi: dict[str, torch.Tensor] = {}
+        self.l24_g6: dict[str, torch.Tensor] = {}
+        self.l24_gb: dict[str, torch.Tensor] = {}
+        self.d_lo: dict[str, torch.Tensor] = {}
+        self.d_hi: dict[str, torch.Tensor] = {}
+        self.d_g6: dict[str, torch.Tensor] = {}
+        self.d_gb: dict[str, torch.Tensor] = {}
         self._gpu_driven_ok: bool = False
         self._stage_slots: dict[str, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
         self._stage_idx: dict[str, int] = {"w1": 0, "w3": 0, "w2": 0}
@@ -1361,6 +1373,52 @@ class E8MoE(nn.Module):
     def load_e8_moe(self, moe_dir: Path, device: torch.device, shared_stage: dict | None = None):
         st, en = self.experts_start_idx, self.experts_end_idx
         gpu_ok = True
+        if self.moe_mode == "leech24":
+            for proj in ("w1", "w3", "w2"):
+                f = moe_dir / f"{self.file_prefix}_{proj}.safetensors"
+                with safe_open(str(f), framework="pt", device="cpu") as sf:
+                    lo = sf.get_slice("codes_lo")[st:en].contiguous()
+                    hi = sf.get_slice("codes_hi")[st:en].contiguous()
+                    g6 = sf.get_slice("gains_6b")[st:en].contiguous()
+                    gb = sf.get_slice("g_bounds")[st:en].contiguous()
+                # Always place tiny g_bounds [n_local, 2] fp16 (<= 192 B!) directly in VRAM!
+                gb_gpu = gb.to(device, non_blocking=True)
+                self.l24_gb[proj] = gb_gpu
+                gb_ptrs = [gb_gpu[i].data_ptr() for i in range(self.n_local_experts)]
+                if self.in_vram:
+                    lo_g = lo.to(device, non_blocking=True)
+                    hi_g = hi.to(device, non_blocking=True)
+                    g6_g = g6.to(device, non_blocking=True)
+                    self.l24_lo[proj] = lo_g
+                    self.l24_hi[proj] = hi_g
+                    self.l24_g6[proj] = g6_g
+                    lo_ptrs = [lo_g[i].data_ptr() for i in range(self.n_local_experts)]
+                    hi_ptrs = [hi_g[i].data_ptr() for i in range(self.n_local_experts)]
+                    g6_ptrs = [g6_g[i].data_ptr() for i in range(self.n_local_experts)]
+                else:
+                    self.l24_lo[proj] = lo
+                    self.l24_hi[proj] = hi
+                    self.l24_g6[proj] = g6
+                    d_lo = CudaModule.register_zero_copy(lo)
+                    d_hi = CudaModule.register_zero_copy(hi)
+                    d_g6 = CudaModule.register_zero_copy(g6)
+                    if d_lo is not None and d_hi is not None and d_g6 is not None:
+                        st_lo = lo[0].numel() * lo.element_size()
+                        st_hi = hi[0].numel() * hi.element_size()
+                        st_g6 = g6[0].numel() * g6.element_size()
+                        lo_ptrs = [d_lo + i * st_lo for i in range(self.n_local_experts)]
+                        hi_ptrs = [d_hi + i * st_hi for i in range(self.n_local_experts)]
+                        g6_ptrs = [d_g6 + i * st_g6 for i in range(self.n_local_experts)]
+                    else:
+                        gpu_ok = False
+                        lo_ptrs = hi_ptrs = g6_ptrs = []
+                if lo_ptrs:
+                    self.d_lo[proj] = torch.from_numpy(np.asarray(lo_ptrs, dtype=np.uint64).view(np.int64)).to(device)
+                    self.d_hi[proj] = torch.from_numpy(np.asarray(hi_ptrs, dtype=np.uint64).view(np.int64)).to(device)
+                    self.d_g6[proj] = torch.from_numpy(np.asarray(g6_ptrs, dtype=np.uint64).view(np.int64)).to(device)
+                    self.d_gb[proj] = torch.from_numpy(np.asarray(gb_ptrs, dtype=np.uint64).view(np.int64)).to(device)
+            self._gpu_driven_ok = gpu_ok and (self.n_local_experts <= 48)
+            return
         code_key = "c12" if self.moe_bits == 1.5 else "c1"
         for proj in ("w1", "w3", "w2"):
             f = moe_dir / f"{self.file_prefix}_{proj}.safetensors"
@@ -1438,6 +1496,16 @@ class E8MoE(nn.Module):
             x_rot, c1_p, sc_p, M, sg, B_tok, out_f32, accumulate, in_idx_packed, out_idx_packed
         )
 
+    def _get_l24_mat(self, proj: str, loc_i: int, device: torch.device):
+        if self.in_vram:
+            return self.l24_lo[proj][loc_i], self.l24_hi[proj][loc_i], self.l24_g6[proj][loc_i], self.l24_gb[proj][loc_i]
+        return (
+            self.l24_lo[proj][loc_i].to(device, non_blocking=True),
+            self.l24_hi[proj][loc_i].to(device, non_blocking=True),
+            self.l24_g6[proj][loc_i].to(device, non_blocking=True),
+            self.l24_gb[proj][loc_i],
+        )
+
     def _get_mat(self, proj: str, loc_i: int, device: torch.device):
         if self.in_vram:
             return self.e8_c1[proj][loc_i], self.e8_sc[proj][loc_i], self.e8_sg[proj][loc_i]
@@ -1481,7 +1549,15 @@ class E8MoE(nn.Module):
                 torch.cuda.synchronize(dev)
                 prof["moe_shared"] += time.perf_counter() - t2
                 t1 = time.perf_counter()
-            if self.moe_bits == 1.5:
+            if self.moe_mode == "leech24":
+                DSL24SCudaKernels.get(dev).moe_l24s_gpu_driven(
+                    cu, x_rot, indices, weights,
+                    self.d_lo["w1"], self.d_hi["w1"], self.d_g6["w1"], self.d_gb["w1"],
+                    self.d_lo["w3"], self.d_hi["w3"], self.d_g6["w3"], self.d_gb["w3"],
+                    self.d_lo["w2"], self.d_hi["w2"], self.d_g6["w2"], self.d_gb["w2"],
+                    y, S, self.n_activated_experts, self.experts_start_idx, self.experts_end_idx, self.swiglu_limit,
+                )
+            elif self.moe_bits == 1.5:
                 cu.moe_e8s_1p5bit_gpu_driven(
                     x_rot, indices, weights,
                     self.d_c1["w1"], self.d_sc["w1"], self.d_sg["w1"],
@@ -1614,6 +1690,7 @@ class E8MoE(nn.Module):
                 torch.cuda.synchronize(dev)
                 prof["moe_gate"] += time.perf_counter() - t0
                 t1 = time.perf_counter()
+            lker = DSL24SCudaKernels.get(dev) if self.moe_mode == "leech24" else None
             for global_i in range(self.experts_start_idx, self.experts_end_idx):
                 if counts[global_i] == 0:
                     continue
@@ -1621,6 +1698,23 @@ class E8MoE(nn.Module):
                 idx, top = torch.where(indices == global_i)
                 xr = x_rot[idx]
                 w = weights[idx, top, None]
+
+                if self.moe_mode == "leech24":
+                    lo1, hi1, g61, gb1 = self._get_l24_mat("w1", loc_i, dev)
+                    W1_bf = lker.decode_matrix_bf16(lo1, hi1, g61, gb1, M=2304)
+                    gate = F.linear(xr, W1_bf).float()
+                    lo3, hi3, g63, gb3 = self._get_l24_mat("w3", loc_i, dev)
+                    W3_bf = lker.decode_matrix_bf16(lo3, hi3, g63, gb3, M=2304)
+                    up = F.linear(xr, W3_bf).float()
+                    if self.swiglu_limit > 0:
+                        up = up.clamp(-self.swiglu_limit, self.swiglu_limit)
+                        gate = gate.clamp(max=self.swiglu_limit)
+                    h = (F.silu(gate) * up) * w
+                    h_rot = fwht_block_last_dim(h, 256).to(torch.bfloat16)
+                    lo2, hi2, g62, gb2 = self._get_l24_mat("w2", loc_i, dev)
+                    W2_bf = lker.decode_matrix_bf16(lo2, hi2, g62, gb2, M=5120)
+                    y[idx] += F.linear(h_rot, W2_bf).float()
+                    continue
 
                 tc0 = time.perf_counter() if prof is not None else 0.0
                 c1_1, sc_1, sg_1 = self._get_mat("w1", loc_i, dev)
@@ -1676,6 +1770,7 @@ class Block(nn.Module):
         disable_engram: bool = False,
         moe_bits: float = 2.0,
         shapes_1p5_bf16: torch.Tensor | None = None,
+        moe_mode: str = "e8_2bit",
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -1687,7 +1782,7 @@ class Block(nn.Module):
         self.attn = Attention(layer_id, args)
         self.ffn = E8MoE(
             layer_id, args, cb_inv_bf16, in_vram=in_vram, use_triton=use_triton,
-            moe_bits=moe_bits, shapes_1p5_bf16=shapes_1p5_bf16,
+            moe_bits=moe_bits, shapes_1p5_bf16=shapes_1p5_bf16, moe_mode=moe_mode,
         )
         self.engram = (
             E8EngramLayer(args, layer_id, engram_layout, model_dir, e8_engram_lut, disable=disable_engram)
@@ -1905,6 +2000,7 @@ class DSparkBlock(nn.Module):
         args: ModelArgs,
         cb_inv_bf16: torch.Tensor,
         use_triton: bool = True,
+        mtp_moe_mode: str = "e8_2bit",
     ):
         super().__init__()
         layer_id = args.n_layers + stage_id
@@ -1927,6 +2023,7 @@ class DSparkBlock(nn.Module):
             n_routed_experts=args.dspark_n_routed_experts,
             n_activated_experts=args.dspark_n_activated_experts,
             file_prefix=f"mtp_{stage_id}",
+            moe_mode=mtp_moe_mode,
         )
         self.attn_norm = RMSNorm(args.dim, self.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, self.norm_eps)
@@ -2002,6 +2099,7 @@ class DeepSeekV41E8Transformer(nn.Module):
         disable_engram: bool = False,
         enable_mtp: bool = False,
         moe_bits: float = 2.0,
+        moe_mode: str = "e8_2bit",
     ):
         super().__init__()
         self.args = args
@@ -2009,12 +2107,18 @@ class DeepSeekV41E8Transformer(nn.Module):
         self.hc_mult = args.hc_mult
         self.enable_mtp = enable_mtp
         self.moe_bits = moe_bits
+        self.moe_mode = moe_mode
+        self.mtp_moe_mode = (
+            "leech24"
+            if (moe_mode == "leech24" and (model_dir / "moe_leech24_2bit" / "mtp_0_w1.safetensors").exists())
+            else "e8_2bit"
+        )
         self.target_layer_ids = set(args.dspark_target_layer_ids)
 
         _, _, _, _, _, full_cb_inv = build_e8s_tables(4096)
         self.cb_inv_bf16 = torch.from_numpy(full_cb_inv).to(device=device, dtype=torch.bfloat16)
         self.shapes_1p5_bf16: torch.Tensor | None = None
-        if moe_bits == 1.5:
+        if moe_mode == "e8_1p5bit":
             cb_p = model_dir / "moe_e8_1p5bit" / "codebook_256x8.safetensors"
             self.shapes_1p5_bf16 = load_file(str(cb_p))["shapes_bf16"].to(device=device, dtype=torch.bfloat16).contiguous()
             h8_sgn = torch.from_numpy(np.where(build_h8_codewords() == 1, 1.0, -1.0).astype(np.float32)).to(device)
@@ -2044,6 +2148,7 @@ class DeepSeekV41E8Transformer(nn.Module):
                     disable_engram=disable_engram,
                     moe_bits=moe_bits,
                     shapes_1p5_bf16=self.shapes_1p5_bf16,
+                    moe_mode=moe_mode,
                 )
                 for i in range(args.n_layers)
             ]
@@ -2051,7 +2156,7 @@ class DeepSeekV41E8Transformer(nn.Module):
         self.norm = RMSNorm(args.dim, args.norm_eps)
         self.head = ParallelHead(args.vocab_size, args.dim)
         self.mtp = nn.ModuleList(
-            [DSparkBlock(s, args, self.cb_inv_bf16, use_triton=use_triton) for s in range(args.n_mtp_layers)]
+            [DSparkBlock(s, args, self.cb_inv_bf16, use_triton=use_triton, mtp_moe_mode=self.mtp_moe_mode) for s in range(args.n_mtp_layers)]
             if enable_mtp and args.dspark_block_size > 0
             else []
         )
@@ -2159,8 +2264,16 @@ class DeepSeekV41E8Transformer(nn.Module):
             print(f"Loaded all {len(loaded)} lossless backbone{'+MTP' if self.enable_mtp else ''} params in {time.perf_counter()-t0:.1f}s!", flush=True)
 
         t1 = time.perf_counter()
-        moe_dir = model_dir / ("moe_e8_1p5bit" if self.moe_bits == 1.5 else "moe_e8_2bit")
-        mtp_dir = model_dir / "moe_e8_2bit"
+        if self.moe_mode == "leech24":
+            moe_dir = model_dir / "moe_leech24_2bit"
+            bits_lbl = "Leech-24D L24S (2.25b)"
+        elif self.moe_mode == "e8_1p5bit":
+            moe_dir = model_dir / "moe_e8_1p5bit"
+            bits_lbl = "E8S-1.56b"
+        else:
+            moe_dir = model_dir / "moe_e8_2bit"
+            bits_lbl = "E8S-2bit"
+        mtp_dir = model_dir / ("moe_leech24_2bit" if self.mtp_moe_mode == "leech24" else "moe_e8_2bit")
         shared_stage: dict = {}
         for i, layer in enumerate(self.layers):
             layer.ffn.load_e8_moe(moe_dir, self.device, shared_stage=shared_stage)
@@ -2169,8 +2282,8 @@ class DeepSeekV41E8Transformer(nn.Module):
         torch.cuda.synchronize(self.device)
         if rank == 0:
             alloc_gb = torch.cuda.memory_allocated(self.device) / 1e9
-            mtp_str = f" + 3L x {self.args.dspark_n_routed_experts // world_size} MTP experts (2-bit VRAM)" if self.enable_mtp else ""
-            bits_lbl = "E8S-1.56b" if self.moe_bits == 1.5 else "E8S-2bit"
+            mtp_lbl = "L24S VRAM" if self.mtp_moe_mode == "leech24" else "2-bit VRAM"
+            mtp_str = f" + 3L x {self.args.dspark_n_routed_experts // world_size} MTP experts ({mtp_lbl})" if self.enable_mtp else ""
             print(
                 f"Loaded 40L x {self.args.n_routed_experts // world_size} local {bits_lbl} experts/GPU{mtp_str} "
                 f"in {time.perf_counter()-t1:.1f}s | GPU0 VRAM = {alloc_gb:.2f} GB",
@@ -2622,8 +2735,9 @@ def main():
     p.add_argument("--model-dir", type=str, default=str(Path.home() / "deepseek_e8" / "dsv41_e8_2bit"))
     p.add_argument("--config", type=str, default="", help="Path to inference_config.json (auto-discovered if omitted)")
     p.add_argument("--mode", type=str, default="demo", choices=["demo", "ppl", "all", "profile", "spec_check"])
-    p.add_argument("--vram-moe-layers", type=int, default=-1, help="MoE layers resident in VRAM (-1 = auto: 28 for 2-bit, 40 for 1.56-bit)")
-    p.add_argument("--moe-bits", type=float, default=2.0, choices=[2.0, 1.5], help="Main MoE bitwidth: 2.0 (2.125 bpp) or 1.5 (1.5625 bpp all-VRAM)")
+    p.add_argument("--vram-moe-layers", type=int, default=-1, help="MoE layers resident in VRAM (-1 = auto: 27 leech24, 28 e8_2bit, 40 e8_1p5bit)")
+    p.add_argument("--moe-mode", type=str, default="auto", choices=["auto", "leech24", "e8_2bit", "e8_1p5bit"], help="MoE lattice codec mode")
+    p.add_argument("--moe-bits", type=float, default=2.0, choices=[2.0, 1.5], help="Legacy bitwidth flag (maps 1.5 -> e8_1p5bit if --moe-mode=auto)")
     p.add_argument("--prompt", type=str, default="", help="Custom user prompt (overrides built-in 4 demo prompts)")
     p.add_argument("--max-seq-len", type=int, default=2048)
     p.add_argument("--max-new-tokens", type=int, default=160)
@@ -2636,8 +2750,20 @@ def main():
     p.add_argument("--ppl-seq-len", type=int, default=512)
     p.add_argument("--ppl-tokens", type=int, default=4096)
     args_cli = p.parse_args()
+    model_dir_probe = Path(args_cli.model_dir)
+    if args_cli.moe_mode == "auto":
+        if args_cli.moe_bits == 1.5:
+            moe_mode = "e8_1p5bit"
+        elif (model_dir_probe / "moe_leech24_2bit" / "layer_00_w1.safetensors").exists():
+            moe_mode = "leech24"
+        else:
+            moe_mode = "e8_2bit"
+    else:
+        moe_mode = args_cli.moe_mode
+    if moe_mode == "e8_1p5bit":
+        args_cli.moe_bits = 1.5
     if args_cli.vram_moe_layers < 0:
-        args_cli.vram_moe_layers = 40 if args_cli.moe_bits == 1.5 else 28
+        args_cli.vram_moe_layers = 40 if moe_mode == "e8_1p5bit" else (27 if moe_mode == "leech24" else 28)
     use_mtp = args_cli.spec or (args_cli.mode == "spec_check")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -2683,6 +2809,8 @@ def main():
     compute_stream = torch.cuda.Stream(device)
     cu_inst = DSE8CudaKernels.get(device)
     cu_inst.set_stream(compute_stream)
+    if moe_mode == "leech24":
+        DSL24SCudaKernels.get(device).set_stream(compute_stream)
     torch.cuda.set_stream(compute_stream)
 
     if use_shm_ar:
@@ -2702,9 +2830,9 @@ def main():
                 pass
 
     if rank == 0:
-        b_lbl = "1.56-bit" if args_cli.moe_bits == 1.5 else "2-bit"
+        b_lbl = "Leech-24D L24S (2.25b)" if moe_mode == "leech24" else ("E8 1.56-bit" if moe_mode == "e8_1p5bit" else "E8 2-bit")
         print(
-            f"DeepSeek-V4.1-Flash-1214 E8 {b_lbl} v8 Runtime | world_size={world_size} | "
+            f"DeepSeek-V4.1-Flash-1214 {b_lbl} v9 Runtime | world_size={world_size} | "
             f"vram_moe_layers={args_cli.vram_moe_layers}/40 | shm_ar={'ON' if use_shm_ar else 'OFF'} | "
             f"cuda_graph={'ON' if use_cg else 'OFF'} | "
             f"engram={'OFF' if args_cli.disable_engram else 'ON (1.0625b)'} | "
@@ -2722,6 +2850,7 @@ def main():
         disable_engram=args_cli.disable_engram,
         enable_mtp=use_mtp,
         moe_bits=args_cli.moe_bits,
+        moe_mode=moe_mode,
     )
     model.load_weights(model_dir)
     if use_cg:
