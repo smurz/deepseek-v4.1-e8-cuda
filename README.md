@@ -1,6 +1,6 @@
 # deepseek-v4.1-leech24-cuda
 
-**Run `DeepSeek-V4.1-Flash-1214` (`760B` parameters, `~560 GB` mixed FP4/FP8 → `148.2 – 193.4 GB`) at up to `37.2 tok/s` across `8 × 16 GB RTX A4000` PCIe GPUs (no NVLink, no `nvcc`, no TileLang) — powered by the v2.1 24D Algebraic Leech ($\Lambda_{24}$) lattice architecture (`L24S-48`: `93.29%` HumanEval / `97.0%` GSM8K / `PPL 5.74`; All-VRAM `L24A-38` v2.1 Exact-Golay + Adaptive Shrinkage LDLQ: `PPL 7.09`, `40/40` VRAM, up to `36+ tok/s`).**
+**Run `DeepSeek-V4.1-Flash-1214` (`760B` parameters, `~560 GB` mixed FP4/FP8 → `148.2 – 193.4 GB`) at up to `37.2 tok/s` across `8 × 16 GB RTX A4000` PCIe GPUs (no NVLink, no `nvcc`, no TileLang) — powered by the v2.1 24D Algebraic Leech ($\Lambda_{24}$) lattice architecture (`L24S-48`: `93.29%` HumanEval / `97.0%` GSM8K / `PPL 5.74`; All-VRAM `L24A-38` v2.1 Exact-Golay + Adaptive Shrinkage LDLQ: `PPL 7.09`, `70.7%` MMLU-Pro, `46.0%` GPQA Diamond, `40/40` VRAM, up to `36 tok/s`).**
 
 `deepseek-v4.1-leech24-cuda` is a **Block-FWHT + 24D Leech ($\Lambda_{24}$) & 8D $E_8$ lattice quantization codec** and **zero-`nvcc` NVRTC CUDA distributed inference engine** built specifically for the `DeepSeek-V4.1-Flash-1214` architecture (40 layers × 384 routed MoE experts, 768M-row `Engram` N-gram memory, Hyper-Connections `hc=4`, compressed-latent Sparse MLA + Indexer, and native 3-layer `DSpark/MTP` speculative drafting with a 5-token Markov head).
 
@@ -18,6 +18,7 @@
        - `w1, w3`: shared `H_in [5120, 5120]` (`damp_in = 0.25`) → 40-layer mean Hessian rel-error `w13_H = 0.199` (down from `~0.308` RTN).
        - `w2`: per-expert full `H_w2 [2304, 2304]` with **sample-adaptive shrinkage** $\lambda_{\mathrm{w2}}(n) = 0.75 + 256 / \max(n, 1)$ (protecting rare experts with low routing counts while capturing full cross-block correlations; native `H_256` coords with no SwiGLU permutation to avoid late-layer 9-block variance spikes!) → 40-layer mean `w2_H = 0.146` (below even 2.25-bit `L24S-48 RTN` `0.218` across all 40 layers!).
   - **Held-out WikiText-2 Raw PPL (`4,088` tok, `seq_len=512`):** drops by **`-0.6279`** from **`7.7171` → `7.0892`** (vs `9.3288` for legacy `E8S-H8 1.56b`, total `-2.2396` PPL gain at ~1.58 bpp!).
+  - **Hard-reasoning leap at 1.583 bpp:** boosts **MMLU-Pro** by **`+5.71 pp`** (**`65.00%` → `70.71%`**, within 1 question of 2.25-bit `L24S-48`'s `71.43%`!) and **GPQA Diamond** by **`+11.00 pp`** (**`35.00%` → `46.00%`**, cutting truncations `55 → 41`), lifting the 5-benchmark macro average from `70.69%` → **`73.11%`** (`+2.42 pp`) at up to **`35.8 tok/s`**!
 - **Track 1 (Quality Flagship) — `L24S-48` (`2.250 bpp`, `156.71 GB` for 40L Main + 3L MTP):**
   - Exact **48-bit algebraic spherical Odd-Leech ($\Lambda_{24}$)** codebook (`173` odd multisets $m \le 14$ = `68,719,442,440` shapes × `4,096` Extended Binary Golay $\mathcal{G}_{24}$ codewords = **`281.47 trillion`** exact Leech lattice points) + `6-bit` per-24D uniform radial gain (`3 × 8` tiling).
   - Pure data-free (`0` calibration data): cuts MoE weight MSE by **`-23.2%`** (`rel_err = 0.2598` vs `0.2964` for `E8S 2.125-bit`) and slashes held-out **WikiText-2 Raw PPL (`4,088` tok) by `-0.4168`** from **`6.1568` → `5.7400`**.
@@ -35,12 +36,12 @@ Evaluated directly on official Hugging Face datasets (`thinking_mode="chat"`, gr
 | **HumanEval** *(164)* | `79.4%` *(Base)* | **`93.29%`** (`153/164`) | `90.85%` (`149/164`) | `91.46%` (`150/164`) | `29.4` / **`35.8–37.2`** tok/s |
 | **GSM8K** *(100)* | `93.0%` *(Base)* | **`97.00%`** (`97/100`) | `95.00%` (`95/100`) | `96.00%` (`96/100`) | `25.1` / **`29.8–30.7`** tok/s |
 | **MATH-500** *(100)* | `61.1%` / `82.8%` | **`66.00%`**\* (`66/100`) | `63.00%`\* (`63/100`) | `66.00%`\* (`66/100`) | `25.4` / **`28.7`** tok/s |
-| **MMLU-Pro** *(140)* | `74.1%` / `81.2%` | **`71.43%`**\* (`100/140`) | *in progress*‡ | `65.00%`\* (`91/140`) | `18.4` / **`21.3`** tok/s |
-| **GPQA Diamond** *(100)* | `68.4%` / `90.9%`† | **`52.00%`**\* (`52/100`) | *in progress*‡ | `35.00%`\* (`35/100`) | `17.5` / **`18.5`** tok/s |
+| **MMLU-Pro** *(140)* | `74.1%` / `81.2%` | **`71.43%`**\* (`100/140`) | **`70.71%`**\* (`99/140`) | `65.00%`\* (`91/140`) | `18.4` / **`21.3`** tok/s |
+| **GPQA Diamond** *(100)* | `68.4%` / `90.9%`† | **`52.00%`**\* (`52/100`) | **`46.00%`**\* (`46/100`) | `35.00%`\* (`35/100`) | `17.5` / **`19.1`** tok/s |
+| **5-Bench Macro Avg** | — | **`75.94%`** | **`73.11%`** *(+2.42 pp)* | `70.69%` | `17.5–29.4` / **`19.1–35.8`** tok/s |
 
-- **‡`L24A-38` v2.1 `MMLU-Pro` & `GPQA Diamond`:** Full 604-task eval is actively finishing (`MMLU-Pro` tracking `71.67%` at `120/140` vs `65.00%` for v2.0 RTN); exact final scores will be filled in as soon as the run completes.
 - **Datasets:** `openai/openai_humaneval` (full 164 unit tests `pass@1`), `openai/gsm8k`, `HuggingFaceH4/MATH-500` (L1–L5 stratified, SymPy EM), `TIGER-Lab/MMLU-Pro` (`10 × 14` disciplines), `fingertap/GPQA-Diamond`.
-- **\*Token caps (`chat` mode, no `<think>`):** HumanEval (`384`) and GSM8K (`384`) had **`0`** truncations. Long chains hit caps on MATH-500 (`640`), MMLU-Pro (`384`), and GPQA Diamond (`512`).
+- **\*Token caps (`chat` mode, no `<think>`):** On `L24A-38` v2.1, accuracy on completed (non-truncated) chains is **`93.71%`** on HumanEval (`384` cap, `5` trunc), **`95.96%`** on GSM8K (`384` cap, `1` trunc), **`92.65%`** on MATH-500 (`640` cap, `32` trunc vs `93.0%` v2.0), **`76.80%`** on MMLU-Pro (`384` cap, `15` trunc vs `72.8%` v2.0 and `77.5%` 2.25b), and **`74.58%`** on GPQA Diamond (`512` cap, truncations slashed `55 → 41`).
 - **†Official GPQA:** DeepSeek's `90.9%` is evaluated in `thinking` mode at `reasoning_effort=100` (4K–16K reasoning tokens/question).
 
 ---
