@@ -1,4 +1,4 @@
-"""
+r"""
 Exact Golay-Exhaustive Odd-Leech ($\Lambda_{24}$) GPU Codecs for DeepSeek-V4.1-Flash-1214:
   - DSExactL24A38: Exhaustive Batcher 24-sort search across all 4,096 Extended Binary Golay G_24
                    codewords x all 22 odd-Leech multisets (m <= 7) + batched 32-bit decoder.

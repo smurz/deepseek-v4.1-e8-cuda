@@ -1,10 +1,10 @@
-# deepseek-v4.1-e8-cuda
+# deepseek-v4.1-leech24-cuda
 
 **Run `DeepSeek-V4.1-Flash-1214` (`760B` parameters, `~560 GB` mixed FP4/FP8 → `148.2 – 193.4 GB`) at up to `37.2 tok/s` across `8 × 16 GB RTX A4000` PCIe GPUs (no NVLink, no `nvcc`, no TileLang) — powered by the v2.1 24D Algebraic Leech ($\Lambda_{24}$) lattice architecture (`L24S-48`: `93.29%` HumanEval / `97.0%` GSM8K / `PPL 5.74`; All-VRAM `L24A-38` v2.1 Exact-Golay + Adaptive Shrinkage LDLQ: `PPL 7.09`, `40/40` VRAM, up to `36+ tok/s`).**
 
-`deepseek-v4.1-e8-cuda` is a **Block-FWHT + 24D Leech ($\Lambda_{24}$) & 8D $E_8$ lattice quantization codec** and **zero-`nvcc` NVRTC CUDA distributed inference engine** built specifically for the `DeepSeek-V4.1-Flash-1214` architecture (40 layers × 384 routed MoE experts, 768M-row `Engram` N-gram memory, Hyper-Connections `hc=4`, compressed-latent Sparse MLA + Indexer, and native 3-layer `DSpark/MTP` speculative drafting with a 5-token Markov head).
+`deepseek-v4.1-leech24-cuda` is a **Block-FWHT + 24D Leech ($\Lambda_{24}$) & 8D $E_8$ lattice quantization codec** and **zero-`nvcc` NVRTC CUDA distributed inference engine** built specifically for the `DeepSeek-V4.1-Flash-1214` architecture (40 layers × 384 routed MoE experts, 768M-row `Engram` N-gram memory, Hyper-Connections `hc=4`, compressed-latent Sparse MLA + Indexer, and native 3-layer `DSpark/MTP` speculative drafting with a 5-token Markov head).
 
-> **Pre-compressed weights on Hugging Face:** [`mur3ai/DeepSeek-V4.1-Flash-1214-E8-CUDA`](https://huggingface.co/mur3ai/DeepSeek-V4.1-Flash-1214-E8-CUDA)  
+> **Pre-compressed weights on Hugging Face:** [`mur3ai/DeepSeek-V4.1-Flash-1214-Leech24-CUDA`](https://huggingface.co/mur3ai/DeepSeek-V4.1-Flash-1214-Leech24-CUDA)  
 > **Companion 35B single-GPU project:** [`smurz/qwen4-leech24-cuda`](https://github.com/smurz/qwen4-leech24-cuda) · **Zero-dependency C17/CUDA runner:** [`smurz/qwen4-leech24-c`](https://github.com/smurz/qwen4-leech24-c)
 
 ---
@@ -38,7 +38,7 @@ Evaluated directly on official Hugging Face datasets (`thinking_mode="chat"`, gr
 | **MMLU-Pro** *(140)* | `74.1%` / `81.2%` | **`71.43%`**\* (`100/140`) | *in progress*‡ | `65.00%`\* (`91/140`) | `18.4` / **`21.3`** tok/s |
 | **GPQA Diamond** *(100)* | `68.4%` / `90.9%`† | **`52.00%`**\* (`52/100`) | *in progress*‡ | `35.00%`\* (`35/100`) | `17.5` / **`18.5`** tok/s |
 
-- **‡`L24A-38` v2.1 `MMLU-Pro` & `GPQA Diamond`:** Full 604-task eval is actively finishing (`MMLU-Pro` tracking `71.00%` at `100/140` vs `65.00%` for v2.0 RTN); exact final scores will be filled in as soon as the run completes.
+- **‡`L24A-38` v2.1 `MMLU-Pro` & `GPQA Diamond`:** Full 604-task eval is actively finishing (`MMLU-Pro` tracking `71.67%` at `120/140` vs `65.00%` for v2.0 RTN); exact final scores will be filled in as soon as the run completes.
 - **Datasets:** `openai/openai_humaneval` (full 164 unit tests `pass@1`), `openai/gsm8k`, `HuggingFaceH4/MATH-500` (L1–L5 stratified, SymPy EM), `TIGER-Lab/MMLU-Pro` (`10 × 14` disciplines), `fingertap/GPQA-Diamond`.
 - **\*Token caps (`chat` mode, no `<think>`):** HumanEval (`384`) and GSM8K (`384`) had **`0`** truncations. Long chains hit caps on MATH-500 (`640`), MMLU-Pro (`384`), and GPQA Diamond (`512`).
 - **†Official GPQA:** DeepSeek's `90.9%` is evaluated in `thinking` mode at `reasoning_effort=100` (4K–16K reasoning tokens/question).
@@ -87,8 +87,8 @@ Measured on dual-socket AMD EPYC 7513 (`251 GiB` RAM, Ubuntu Linux, greedy `temp
 Requires Linux, Python 3.11+, 8 × NVIDIA Ampere/Ada/Hopper GPUs (`≥ 16 GB` VRAM each), CUDA 12 runtime libraries (`libnvrtc.so`), and PyTorch 2.5+:
 
 ```bash
-git clone https://github.com/smurz/deepseek-v4.1-e8-cuda.git
-cd deepseek-v4.1-e8-cuda
+git clone https://github.com/smurz/deepseek-v4.1-leech24-cuda.git
+cd deepseek-v4.1-leech24-cuda
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
